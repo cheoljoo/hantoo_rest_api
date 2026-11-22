@@ -194,6 +194,14 @@ def _holdings(positions: list[dict]) -> dict[str, dict]:
     return out
 
 
+def _stock_pl(positions: list[dict]) -> dict:
+    """주식(ETF 포함, kind == '주식')만의 원금·평가·손익. 현금·채권·금·펀드는 뺀다."""
+    pur = sum(p["purchase"] for p in positions if p["kind"] == "주식")
+    ev = sum(p["eval"] for p in positions if p["kind"] == "주식")
+    pl = sum(p["pl"] for p in positions if p["kind"] == "주식")
+    return {"purchase": pur, "eval": ev, "pl": pl, "rate": pl / pur * 100 if pur else 0.0}
+
+
 def _pie_slices(holds: dict[str, dict], top: int = 10) -> tuple[list[str], list[float]]:
     """평가액 상위 `top`개만 따로 두고 나머지는 '기타'로 묶는다."""
     ranked = sorted(holds.items(), key=lambda kv: -kv[1]["eval"])
@@ -217,6 +225,11 @@ def _render_account(label: str, acct: dict, positions: list[dict], idx: int, fx:
     c3.metric("매입금액", _won(acct["purchase"]))
     c4.metric("예수금·현금", _won(acct["cash"]))
     c5.metric("채권 (매수금액)", _won(acct["bond"]))
+    sp = _stock_pl(positions)
+    d1, d2, d3 = st.columns(3)
+    d1.metric("주식 원금", _won(sp["purchase"]))
+    d2.metric("주식 평가금액", _won(sp["eval"]))
+    d3.metric("주식 평가손익", _won(sp["pl"]), f"{sp['rate']:+.2f}%")
     if acct["note"]:
         st.caption(acct["note"])
     if not positions:
@@ -263,6 +276,27 @@ def _render_analysis(date: str, data: dict) -> None:
     c2.metric("집중도 (HHI)", f"{s['hhi']:.3f}", help="종목 비중 제곱합. 0.1 미만 분산, 0.25 이상 집중")
     top = s["top_holdings"][0] if s["top_holdings"] else None
     c3.metric("최대 종목 비중", f"{top['weight']:.1f}%" if top else "-", top["name"] if top else None)
+
+    st.markdown("**주식 원금 · 평가손익 (현금·채권·금·펀드 제외)**")
+    allpos, rows = data["positions"], []
+    for a in data["accounts"]:
+        mine = [p for p in allpos if p["account"] == a["label"]]
+        if any(p["kind"] == "주식" for p in mine):
+            rows.append((a["label"], _stock_pl(mine)))
+    tot = _stock_pl(allpos)
+    t1, t2, t3 = st.columns(3)
+    t1.metric("전체 주식 원금", _won(tot["purchase"]))
+    t2.metric("전체 주식 평가금액", _won(tot["eval"]))
+    t3.metric("전체 주식 평가손익", _won(tot["pl"]), f"{tot['rate']:+.2f}%")
+    rows.append(("전체", tot))
+    st.dataframe(
+        styled_pl([{"계좌": n, "주식 원금": f"{r['purchase']:,.0f}원", "주식 평가금액": f"{r['eval']:,.0f}원",
+                    "주식 평가손익": f"{r['pl']:,.0f}원", "손익률": f"{r['rate']:+.2f}%"} for n, r in rows],
+                  ["주식 평가손익", "손익률"]),
+        width="stretch", hide_index=True, key="an_stock_pl",
+    )
+    st.caption("주식은 구분이 '주식'인 항목(개별주·ETF)입니다. 미국 주식은 달러 매입가 대비 손익이며 당일 환율로 환산합니다. "
+               "미래에셋 수동 장부는 원화 항목의 매입=평가라 손익이 0입니다.")
 
     left, right = st.columns(2)
     kinds = {k: v for k, v in s["by_kind"].items() if v > 0}
