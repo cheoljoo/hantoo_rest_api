@@ -262,6 +262,139 @@ def _render_account(label: str, acct: dict, positions: list[dict], idx: int, fx:
         right.caption("주식·ETF·금·펀드 보유가 없어 종목별 비중은 그리지 않습니다.")
 
 
+# 투자처 분류 (표시 순서 = 이 순서). 모든 보유 항목은 반드시 이 중 하나에 들어간다.
+_BUCKETS = ["국채", "회사채", "현금", "금", "S&P500", "나스닥(반도체 포함)", "직접 주식", "한국주식",
+            "유럽주식", "인도주식", "중국주식", "기타"]
+_ETF_BRANDS = ("KODEX", "TIGER", "PLUS", "RISE", "HANARO", "ACE", "SOL", "KOSEF", "KIWOOM", "ARIRANG",
+               "KBSTAR", "TIMEFOLIO", "WON", "1Q", "마이티", "히어로즈")
+
+
+def _is_etf(name: str) -> bool:
+    return name.upper().startswith(_ETF_BRANDS)
+
+
+def _bucket(p: dict) -> str:
+    """보유 항목 하나의 투자처. 증권사 구분(kind)을 먼저 보고, ETF는 이름으로 나눈다."""
+    name, kind = p["name"].upper(), p["kind"]
+
+    def has(*words: str) -> bool:
+        return any(w in name for w in words)
+
+    if name == "IRP":  # 미래에셋 수동 장부의 IRP 잔액은 내용을 알 수 없다
+        return "기타"
+    if kind == "현금" or has("CD금리"):
+        return "현금"
+    if kind == "금" or has("금현물", "골드"):
+        return "금"
+    if has("회사채", "캐피탈") or has("카드채", "금융채"):
+        return "회사채"
+    if has("국채", "국고채", "미국채", "도시철도", "국민주택", "통안"):
+        return "국채"
+    if kind == "채권":
+        return "회사채"
+    if kind != "주식":
+        return "기타"
+    if not _is_etf(name):  # 개별 기업 (국내·해외)
+        return "직접 주식"
+    if has("S&P500"):
+        return "S&P500"
+    if has("나스닥", "미국반도체", "필라델피아"):
+        return "나스닥(반도체 포함)"
+    if has("유럽", "유로"):
+        return "유럽주식"
+    if has("인도", "니프티"):
+        return "인도주식"
+    if has("차이나", "중국", "항셍"):
+        return "중국주식"
+    if has("신흥국", "미국", "글로벌", "선진국", "일본", "MSCI"):
+        return "기타"
+    return "한국주식"
+
+
+def _currency_of(p: dict, exposure: bool) -> str:
+    """원/달러 구분. `exposure`면 원화로 산 환노출(비헤지) 미국 ETF도 달러로 본다."""
+    if p["currency"] == "USD":
+        return "달러"
+    if exposure and _is_etf(p["name"]) and "(H" not in p["name"] and "합성 H" not in p["name"]:
+        if "미국" in p["name"]:
+            return "달러"
+        if _bucket(p) in ("유럽주식", "인도주식", "중국주식") or "신흥국" in p["name"]:
+            return "기타 외화"
+    return "원"
+
+
+def _group_rows(positions: list[dict], key, order: list[str]) -> list[dict]:
+    """`key(p)`로 묶은 평가·매입·손익 합계. `order`에 있는 항목은 0원이어도 남긴다."""
+    acc = {k: [0.0, 0.0, 0.0] for k in order}
+    for p in positions:
+        a = acc.setdefault(key(p), [0.0, 0.0, 0.0])
+        a[0] += p["eval"]
+        a[1] += p["purchase"]
+        a[2] += p["pl"]
+    return [{"name": k, "eval": v[0], "purchase": v[1], "pl": v[2]} for k, v in acc.items()]
+
+
+def _group_table(rows: list[dict], head: str, key: str) -> None:
+    total = {f: sum(r[f] for r in rows) for f in ("eval", "purchase", "pl")}
+    st.dataframe(
+        styled_pl([{head: r["name"], "평가(원)": f"{r['eval']:,.0f}원", "손익(원)": f"{r['pl']:,.0f}원",
+                    "손익률": f"{r['pl'] / r['purchase'] * 100:+.2f}%" if r["purchase"] else "-",
+                    "비율": f"{r['eval'] / total['eval'] * 100:.1f}%" if total["eval"] else "-"}
+                   for r in [*rows, {"name": "합계", **total}]], ["손익(원)", "손익률"]),
+        width="stretch", height="content", hide_index=True, key=key,
+    )
+
+
+def _group_pie(rows: list[dict], title: str, key: str) -> None:
+    rows = [r for r in rows if r["eval"] > 0]
+    fig = px.pie(names=[r["name"] for r in rows], values=[r["eval"] for r in rows], hole=0.45, title=title)
+    fig.update_layout(height=320, margin=dict(t=40, b=0, l=0, r=0))
+    st.plotly_chart(fig, width="stretch", key=key)
+
+
+def _render_breakdown(data: dict) -> None:
+    """자산군별·증권사별·투자처별·원/달러 비중: 파이 차트 + 손익 표."""
+    pos = data["positions"]
+    broker_of = {a["label"]: a["broker"] for a in data["accounts"]}
+    left, right = st.columns(2)
+    with left:
+        rows = _group_rows(pos, lambda p: p["kind"], [])
+        rows.sort(key=lambda r: -r["eval"])
+        _group_pie(rows, "자산군별 비중", "an_kind")
+        _group_table(rows, "자산군", "an_kind_tbl")
+    with right:
+        rows = _group_rows(pos, lambda p: broker_of.get(p["account"], p["account"]), [])
+        rows.sort(key=lambda r: -r["eval"])
+        _group_pie(rows, "증권사별 비중", "an_broker")
+        _group_table(rows, "증권사", "an_broker_tbl")
+
+    left, right = st.columns(2)
+    with left:
+        rows = _group_rows(pos, _bucket, _BUCKETS)
+        _group_pie(rows, "투자처별 비중", "an_bucket")
+        _group_table(rows, "투자처", "an_bucket_tbl")
+    with right:
+        mode = st.radio("원·달러 기준", ["결제 통화", "환노출"], horizontal=True, key="an_fx_mode",
+                        help="결제 통화: 달러로 산 자산만 달러. 환노출: 원화로 산 환헤지 안 한 미국 ETF도 달러로 봅니다.")
+        exposure = mode == "환노출"
+        rows = _group_rows(pos, lambda p: _currency_of(p, exposure), ["원", "달러"])
+        _group_pie(rows, f"원·달러 비율 ({mode} 기준)", "an_fx")
+        _group_table(rows, "통화", "an_fx_tbl")
+    with st.expander("투자처별로 어떤 종목이 들어갔는지 보기"):
+        members: dict[str, dict[str, float]] = {}
+        for p in pos:
+            m = members.setdefault(_bucket(p), {})
+            m[p["name"]] = m.get(p["name"], 0) + p["eval"]
+        st.dataframe(
+            [{"투자처": b, "종목": n, "평가(원)": f"{v:,.0f}원"}
+             for b in _BUCKETS for n, v in sorted(members.get(b, {}).items(), key=lambda kv: -kv[1])],
+            width="stretch", hide_index=True, key="an_bucket_members",
+        )
+    st.caption("손익률은 매입금액 대비, 비율은 평가금액 기준입니다. 채권과 미래에셋 원화 장부 항목은 매입=평가라 손익이 0입니다. "
+               "직접 주식은 국내·해외 개별 기업이고, 서울도시철도채권(지방채)은 국채에 넣었습니다. "
+               "원화로 합산돼 들어오는 예수금은 달러가 섞여 있어도 원으로 셉니다.")
+
+
 def _render_analysis(date: str, data: dict) -> None:
     s = data["stats"]
     st.subheader("📊 계좌 통계")
@@ -298,15 +431,7 @@ def _render_analysis(date: str, data: dict) -> None:
     st.caption("주식은 구분이 '주식'인 항목(개별주·ETF)입니다. 미국 주식은 달러 매입가 대비 손익이며 당일 환율로 환산합니다. "
                "미래에셋 수동 장부는 원화 항목의 매입=평가라 손익이 0입니다.")
 
-    left, right = st.columns(2)
-    kinds = {k: v for k, v in s["by_kind"].items() if v > 0}
-    fig = px.pie(names=list(kinds), values=list(kinds.values()), hole=0.45, title="자산군별 비중")
-    fig.update_layout(height=320, margin=dict(t=40, b=0, l=0, r=0))
-    left.plotly_chart(fig, width="stretch", key="an_kind")
-    brokers = s["by_broker"]
-    fig = px.pie(names=list(brokers), values=list(brokers.values()), hole=0.45, title="증권사별 비중")
-    fig.update_layout(height=320, margin=dict(t=40, b=0, l=0, r=0))
-    right.plotly_chart(fig, width="stretch", key="an_broker")
+    _render_breakdown(data)
 
     st.markdown("**상위 보유 종목**")
     holds = _holdings(data["positions"])
