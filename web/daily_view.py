@@ -12,7 +12,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from hantoo_rest_api import daily_db
+from hantoo_rest_api import daily_db, daily_diff
 from hantoo_rest_api.daily_analysis import MACRO_PHASES
 from hantoo_rest_api.indicators import ALERT_PCT, STALE_DAYS
 from ui_style import inject_tab_css, pct_delta, styled_pl, tab_marker
@@ -395,6 +395,52 @@ def _render_breakdown(data: dict) -> None:
                "원화로 합산돼 들어오는 예수금은 달러가 섞여 있어도 원으로 셉니다.")
 
 
+def _render_change(date: str) -> None:
+    """직전 리포트 대비 총자산이 왜 변했는지: 원인별 · 계좌별 · 항목별."""
+    d = daily_diff.compare_dates(date)
+    if not d:
+        return
+    word = "줄어든" if d["delta"] < 0 else "늘어난"
+    title = f"🔎 총자산이 {word} 이유 · {d['prev_date']} → {d['date']} ({d['delta']:+,.0f}원)"
+    with st.expander(title, expanded=d["delta"] < 0):
+        causes = sorted(((k, v) for k, v in d["causes"].items() if abs(v) >= 0.5), key=lambda kv: kv[1])
+        if not causes and not d["items"]:
+            st.write("변동이 없습니다.")
+            return
+        for a in d["accounts"]:
+            if a["note"]:
+                st.warning(f"{a['account']}: {a['note']} ({a['delta']:+,.0f}원)")
+        st.markdown("**원인별**")
+        st.dataframe(
+            styled_pl([{"원인": daily_diff.CAUSES[k], "금액": f"{v:+,.0f}원"} for k, v in causes]
+                      + [{"원인": "합계", "금액": f"{d['delta']:+,.0f}원"}], ["금액"]),
+            width="stretch", height="content", hide_index=True, key="chg_cause",
+        )
+        if d["fx_before"] and d["fx_after"]:
+            st.caption(f"원/달러 {d['fx_before']:,.2f} → {d['fx_after']:,.2f}원")
+        st.markdown("**계좌별**")
+        st.dataframe(
+            styled_pl([{"계좌": a["account"], "직전": f"{a['before']:,.0f}원", "이번": f"{a['after']:,.0f}원",
+                        "증감": f"{a['delta']:+,.0f}원",
+                        "주요 원인": ", ".join(
+                            f"{daily_diff.CAUSES[k]} {v:+,.0f}원"
+                            for k, v in sorted(a["causes"].items(), key=lambda kv: -abs(kv[1])) if abs(v) >= 0.5
+                        ) or "변동 없음"} for a in d["accounts"]], ["증감"]),
+            width="stretch", height="content", hide_index=True, key="chg_acct",
+        )
+        if d["items"]:
+            st.markdown("**항목별 (많이 줄어든 순)**")
+            st.dataframe(
+                styled_pl([{"계좌": i["account"], "구분": i["kind"], "종목": i["name"], "증감": f"{i['delta']:+,.0f}원",
+                            "무엇이 바뀌었나": i["detail"], "직전 평가": f"{i['before']:,.0f}원",
+                            "이번 평가": f"{i['after']:,.0f}원"} for i in d["items"]], ["증감"]),
+                width="stretch", hide_index=True, key="chg_items",
+            )
+        st.caption("수량 증감은 직전 평가단가 기준입니다. 매수·매도는 수량 증감과 현금 증감이 서로 상쇄되므로, "
+                   "두 금액의 합이 남으면 입출금·배당·이자·수수료·체결가 차이·결제 시차일 수 있습니다. "
+                   "원화로 합산해 들어오는 예수금(달러 포함)의 환율 영향은 현금 증감에 섞입니다.")
+
+
 def _render_analysis(date: str, data: dict) -> None:
     s = data["stats"]
     st.subheader("📊 계좌 통계")
@@ -404,6 +450,7 @@ def _render_analysis(date: str, data: dict) -> None:
     c2.metric("평가손익 (미래에셋 제외 매입 대비)", _won(s["pl"]), f"{s['pl_rate']:+.2f}%")
     c3.metric("현금 비중", f"{s['cash_ratio']:.1f}%")
     c4.metric("달러 자산 비중", f"{s['usd_ratio']:.1f}%")
+    _render_change(date)
     c1, c2, c3 = st.columns(3)
     c1.metric("보유 종목 수", f"{s['holding_count']}")
     c2.metric("집중도 (HHI)", f"{s['hhi']:.3f}", help="종목 비중 제곱합. 0.1 미만 분산, 0.25 이상 집중")

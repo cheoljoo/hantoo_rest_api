@@ -237,6 +237,13 @@ License: Apache License 2.0
 
 ## 일일 리포트 (모드 2)
 
+PSNCS의 최신 DB·장부 파일을 이 PC로 받으려면 Claude Code에서 `/psncs`(`.claude/skills/psncs`)를 쓴다. 내부적으로
+`bash scripts/psncs_pull.sh`(.env의 `PSNCS_*`로 접속, .env가 없으면 에러)가 `data/reports.db` 등을 복사한다.
+
+"계좌 통계"의 "총자산이 줄어든/늘어난 이유"는 직전 리포트와 비교해 변동을 시세·환율·수량 증감·현금·계좌
+조회 실패 등으로 나누고 계좌별·항목별로 보여 준다(`daily_diff.py`). 터미널에서는
+`uv run python -m hantoo_rest_api.daily_diff [YYYY-MM-DD]`.
+
 웹에 접속해 비밀번호를 입력하면 "1️⃣ 실시간" / "2️⃣ 일일 리포트" 중 하나를 고른다.
 모드 2는 매일 02:00 cron(`uv run hantoo-daily`)이 `data/reports.db`(SQLite, git 제외)에
 저장한 결과를 날짜별로 보여 준다.
