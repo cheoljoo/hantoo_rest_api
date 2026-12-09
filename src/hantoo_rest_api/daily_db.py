@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS indicators (
   date TEXT, id TEXT, name TEXT, grp TEXT, macro TEXT, unit TEXT, value REAL, prev REAL,
   change_pct REAL, trend TEXT, as_of TEXT, flag TEXT, error TEXT, PRIMARY KEY (date, id)
 );
+CREATE TABLE IF NOT EXISTS trades (
+  date TEXT, account TEXT, trade_date TEXT, trade_time TEXT, side TEXT,
+  name TEXT, code TEXT, currency TEXT, quantity REAL, price REAL, amount REAL
+);
+CREATE INDEX IF NOT EXISTS trades_date ON trades(date, account);
 """
 
 
@@ -54,10 +59,10 @@ def connect(path: Path = DB_PATH) -> sqlite3.Connection:
 
 def save_run(date: str, created_at: str, accounts: list[dict], indicators: list, stats: dict,
              analysis: str, engine: str, phase: int | None, phase_name: str, phase_reason: str,
-             path: Path = DB_PATH) -> None:
+             path: Path = DB_PATH, trades: list[dict] | None = None) -> None:
     con = connect(path)
     with con:
-        for t in ("runs", "accounts", "positions", "indicators"):
+        for t in ("runs", "accounts", "positions", "indicators", "trades"):
             con.execute(f"DELETE FROM {t} WHERE date=?", (date,))
         con.execute(
             "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?)",
@@ -76,6 +81,11 @@ def save_run(date: str, created_at: str, accounts: list[dict], indicators: list,
             con.execute("INSERT INTO indicators VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (date, i.id, i.name, i.group, i.macro, i.unit, i.value, i.prev, i.change_pct,
                          i.trend, i.as_of, i.flag, i.error))
+        for tr in trades or []:
+            con.execute("INSERT INTO trades VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (date, tr["account"], tr["trade_date"], tr.get("trade_time", ""), tr["side"],
+                         tr["name"], tr.get("code", ""), tr.get("currency", "KRW"),
+                         tr["quantity"], tr["price"], tr["amount"]))
     con.close()
 
 
@@ -100,6 +110,9 @@ def load_run(date: str, path: Path = DB_PATH) -> dict | None:
         "accounts": [dict(r) for r in con.execute("SELECT * FROM accounts WHERE date=? ORDER BY rowid", (date,))],
         "positions": [dict(r) for r in con.execute("SELECT * FROM positions WHERE date=?", (date,))],
         "indicators": [dict(r) for r in con.execute("SELECT * FROM indicators WHERE date=?", (date,))],
+        "trades": [dict(r) for r in con.execute(
+            "SELECT * FROM trades WHERE date=? ORDER BY trade_date DESC, trade_time DESC", (date,)
+        )],
     }
     con.close()
     return out
@@ -206,3 +219,17 @@ def phase_history(before: str, limit: int = 10, path: Path = DB_PATH) -> list[tu
         "SELECT date, phase FROM runs WHERE date<? AND phase IS NOT NULL ORDER BY date DESC LIMIT ?", (before, limit))]
     con.close()
     return rows[::-1]
+
+
+def gold_position_history(start_date: str, end_date: str, path: Path = DB_PATH) -> list[dict]:
+    """`한투 금현물` 계좌의 날짜별 금 보유 수량·매입원금 스냅샷 (오래된 순)."""
+    if not path.exists():
+        return []
+    con = connect(path)
+    rows = [dict(r) for r in con.execute(
+        "SELECT date, name, quantity, purchase FROM positions "
+        "WHERE account='한투 금현물' AND kind='금' AND date>=? AND date<=? ORDER BY date",
+        (start_date, end_date),
+    )]
+    con.close()
+    return rows

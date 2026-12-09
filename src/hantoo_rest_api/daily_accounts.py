@@ -10,19 +10,22 @@ cron에서 돌 수 있도록 순수 함수로 만들었다. 계좌 하나가 실
 
 from __future__ import annotations
 
+import datetime as dt
+import sys
 from dataclasses import asdict, dataclass, field
 
+from . import daily_db
 from .account import get_account_balance
-from .account_activity import get_pension_deposit, is_pension_account
+from .account_activity import get_full_executions, get_pension_deposit, is_pension_account
 from .asset_status import get_asset_status, get_gold_price
 from .auth import get_access_token
 from .bond import get_bond_balance
 from .config import KisConfig, load_configs
 from .funds import load_manual_funds
-from .kiwoom import get_kiwoom_balance, load_kiwoom_configs
+from .kiwoom import get_kiwoom_balance, get_kiwoom_executions, get_kiwoom_history, load_kiwoom_configs
 from .manual_ledger import aggregate, load_ledger
-from .overseas import get_overseas_balance
-from .toss import get_toss_account, get_toss_token, load_toss_config
+from .overseas import get_overseas_balance, get_overseas_executions
+from .toss import get_toss_account, get_toss_orders, get_toss_token, load_toss_config
 
 
 @dataclass
@@ -234,4 +237,158 @@ def collect_accounts(fx: float, us_prices: dict[str, float] | None = None) -> li
         out.append(mirae)
     for snap in out:
         _cash_like(snap)
+    return out
+
+
+def _trade_row(
+    account: str,
+    trade_date: dt.date,
+    trade_time: str,
+    side: str,
+    name: str,
+    code: str,
+    currency: str,
+    quantity: float,
+    price: float,
+    amount: float,
+) -> dict:
+    return {
+        "account": account,
+        "trade_date": trade_date.isoformat(),
+        "trade_time": trade_time,
+        "side": side,
+        "name": name,
+        "code": code,
+        "currency": currency,
+        "quantity": quantity,
+        "price": price,
+        "amount": amount,
+    }
+
+
+def _infer_gold_trades(
+    as_of: dt.date, days: int, accounts: list[dict] | None = None
+) -> list[dict]:
+    """`한투 금현물`은 체결 API가 없어 일별 보유 스냅샷(매입원금·추정수량) 증감으로 매수/매도를 추정한다."""
+    cutoff = as_of - dt.timedelta(days=days)
+    baseline = as_of - dt.timedelta(days=days + 7)
+    snaps = {
+        r["date"]: r
+        for r in daily_db.gold_position_history(baseline.isoformat(), as_of.isoformat())
+    }
+    for a in accounts or []:
+        if a.get("label") == "한투 금현물" and not a.get("error"):
+            for p in a.get("positions", []):
+                if p.get("kind") == "금":
+                    snaps[as_of.isoformat()] = {
+                        "date": as_of.isoformat(),
+                        "name": p.get("name", "금현물 (수량 추정)"),
+                        "quantity": p.get("quantity", 0.0),
+                        "purchase": p.get("purchase", 0.0),
+                    }
+    dates = sorted(snaps)
+    out: list[dict] = []
+    for prev_d, cur_d in zip(dates, dates[1:]):
+        d = dt.date.fromisoformat(cur_d)
+        if not (cutoff <= d <= as_of):
+            continue
+        prev, cur = snaps[prev_d], snaps[cur_d]
+        qty_diff = round(cur["quantity"] - prev["quantity"], 4)
+        pur_diff = round(cur["purchase"] - prev["purchase"])
+        if qty_diff == 0 and abs(pur_diff) < 1000:
+            continue
+        side = "매수 (스냅샷 추정)" if (qty_diff > 0 or pur_diff > 0) else "매도 (스냅샷 추정)"
+        qty = abs(qty_diff)
+        amt = abs(pur_diff)
+        unit = amt / qty if qty else 0.0
+        out.append(_trade_row(
+            "한투 금현물", d, "", side, cur["name"], "", "KRW", qty, unit, amt,
+        ))
+    return out
+
+
+def collect_recent_trades(
+    as_of: dt.date | None = None, days: int = 14, accounts: list[dict] | None = None
+) -> list[dict]:
+    """`as_of` 기준 최근 `days`일(기본 2주) 동안의 모든 계좌 체결/매매 내역을 모은다."""
+    end = as_of or dt.date.today()
+    cutoff = end - dt.timedelta(days=days)
+    out: list[dict] = []
+
+    for c in load_configs():
+        try:
+            token = get_access_token(c)
+        except Exception:
+            continue
+        try:
+            for r in get_full_executions(c, token, years=1):
+                if cutoff <= r.date <= end:
+                    out.append(_trade_row(
+                        c.display_label, r.date, r.time, r.side,
+                        r.stock_name, r.stock_code, "KRW", r.quantity, r.price, r.amount,
+                    ))
+        except Exception:
+            pass
+        try:
+            for r in get_overseas_executions(c, token, days=days):
+                if cutoff <= r.date <= end:
+                    out.append(_trade_row(
+                        c.display_label, r.date, "", r.side,
+                        r.name, r.code, r.currency or "USD", r.quantity, r.price, r.amount,
+                    ))
+        except Exception:
+            pass
+
+    for kcfg in load_kiwoom_configs():
+        label = f"키움 {kcfg.display_label}"
+        try:
+            settled = [r for r in get_kiwoom_history(kcfg, days=days) if r.is_trade and cutoff <= r.date <= end]
+            recent = [r for r in get_kiwoom_executions(kcfg, days=min(days + 1, 5)) if cutoff <= r.date <= end]
+            seen_kw: set[tuple] = set()
+            for r in settled + recent:
+                side = r.memo or r.kind
+                norm_side = "매수" if "매수" in side else ("매도" if "매도" in side else side)
+                key = (r.date.isoformat(), r.code, norm_side, float(r.quantity))
+                if key in seen_kw:
+                    continue
+                seen_kw.add(key)
+                out.append(_trade_row(
+                    label, r.date, r.time, side,
+                    r.name, r.code, "KRW", r.quantity, r.unit_price, r.amount,
+                ))
+        except Exception as e:
+            print(f"[trades] {label} 조회 실패: {e}", file=sys.stderr)
+
+    tcfg = load_toss_config()
+    if tcfg:
+        try:
+            ttok = get_toss_token(tcfg)
+            acct = get_toss_account(tcfg, ttok)
+            for o in get_toss_orders(tcfg, ttok, acct.seq):
+                if o.status == "FILLED" and cutoff <= o.ordered_at.date() <= end:
+                    out.append(_trade_row(
+                        tcfg.display_label, o.ordered_at.date(), o.ordered_at.strftime("%H:%M:%S"),
+                        "매수" if o.side == "BUY" else "매도",
+                        o.symbol, o.symbol, o.currency or "KRW",
+                        o.filled_quantity, o.avg_fill_price, o.filled_amount,
+                    ))
+        except Exception as e:
+            print(f"[trades] {tcfg.display_label} 조회 실패: {e}", file=sys.stderr)
+
+    for r in load_ledger():
+        if not r.quantity:
+            continue
+        try:
+            d = dt.date.fromisoformat(r.date.replace(".", "-"))
+        except ValueError:
+            continue
+        if cutoff <= d <= end:
+            out.append(_trade_row(
+                "미래에셋 (수동)", d, "", "매수" if r.quantity > 0 else "매도",
+                r.name, r.ticker, "USD" if r.currency == "달러" else "KRW",
+                abs(r.quantity), r.price, abs(r.total),
+            ))
+
+    out.extend(_infer_gold_trades(end, days, accounts))
+    out.sort(key=lambda t: (t["trade_date"], t["trade_time"]), reverse=True)
     return out

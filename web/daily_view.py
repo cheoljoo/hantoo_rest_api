@@ -214,7 +214,41 @@ def _pie_slices(holds: dict[str, dict], top: int = 10) -> tuple[list[str], list[
     return names, vals
 
 
-def _render_account(label: str, acct: dict, positions: list[dict], idx: int, fx: float) -> None:
+def _trade_price(val: float, currency: str, fx: float) -> str:
+    if not val:
+        return "-"
+    if currency == "USD":
+        return f"${val:,.2f} (≈{val * fx:,.0f}원)" if fx else f"${val:,.2f}"
+    return f"{val:,.0f}원"
+
+
+def _render_recent_trades(label: str, trades: list[dict], fx: float) -> None:
+    st.subheader("📒 최근 2주일 거래 내역")
+    if not trades:
+        st.caption("최근 2주일 거래 내역이 없습니다.")
+        return
+    rows = [
+        {
+            "일자": t["trade_date"],
+            "시각": t["trade_time"] or "-",
+            "구분": t["side"],
+            "종목": t["name"],
+            "코드": t["code"] or "-",
+            "수량": f"{t['quantity']:,.4g}" if t["quantity"] < 1 else f"{t['quantity']:,.0f}",
+            "단가": _trade_price(t["price"], t["currency"], fx),
+            "거래금액": _trade_price(t["amount"], t["currency"], fx),
+        }
+        for t in trades
+    ]
+    st.dataframe(rows, width="stretch", hide_index=True, key=f"trades_{label}")
+    if any("스냅샷 추정" in t["side"] for t in trades):
+        st.caption("※ 금현물은 체결 API가 지원되지 않아 전일 대비 보유 수량(추정)·매입원금 증감으로 계산했습니다.")
+
+
+def _render_account(
+    label: str, acct: dict, positions: list[dict], idx: int, fx: float,
+    trades: list[dict] | None = None,
+) -> None:
     tab_marker(idx)
     if acct["error"]:
         st.error(f"조회 실패: {acct['error']}")
@@ -234,32 +268,33 @@ def _render_account(label: str, acct: dict, positions: list[dict], idx: int, fx:
         st.caption(acct["note"])
     if not positions:
         st.info("보유 항목이 없습니다.")
-        return
-    st.dataframe(
-        styled_pl([{"구분": p["kind"], "종목": p["name"], "코드": p["code"], "수량": f"{p['quantity']:,.4g}" if p["quantity"] < 1 else f"{p['quantity']:,.0f}",
-          "평균단가": _avg(p, fx), "현재가": _price(p, fx), "매입(원)": f"{p['purchase']:,.0f}원",
-          "평가(원)": f"{p['eval']:,.0f}원", "손익(원)": f"{p['pl']:,.0f}원", "손익률": f"{p['pl_rate']:+.2f}%"}
-         for p in sorted(positions, key=lambda p: -p["eval"])],
-                  ["손익(원)", "손익률"]),
-        width="stretch", hide_index=True, key=f"pos_{label}",
-    )
-    if any(p["currency"] == "USD" and p["price"] for p in positions):
-        st.caption(f"미국 주식은 달러 시세 × 당일 원/달러 {fx:,.2f}원으로 환산한 값입니다 (손익은 달러 기준 매입가 대비).")
-    kinds: dict[str, float] = {}
-    for p in positions:
-        kinds[p["kind"]] = kinds.get(p["kind"], 0) + p["eval"]
-    holds = _holdings(positions)
-    left, right = st.columns(2)
-    fig = px.pie(names=list(kinds), values=list(kinds.values()), hole=0.45, title="자산군 비중")
-    fig.update_layout(height=320, margin=dict(t=40, b=0, l=0, r=0))
-    left.plotly_chart(fig, width="stretch", key=f"pie_{label}")
-    if holds:
-        names, vals = _pie_slices(holds)
-        fig = px.pie(names=names, values=vals, hole=0.45, title="종목별 비중 (주식·ETF·금·펀드)")
-        fig.update_layout(height=320, margin=dict(t=40, b=0, l=0, r=0))
-        right.plotly_chart(fig, width="stretch", key=f"pie_hold_{label}")
     else:
-        right.caption("주식·ETF·금·펀드 보유가 없어 종목별 비중은 그리지 않습니다.")
+        st.dataframe(
+            styled_pl([{"구분": p["kind"], "종목": p["name"], "코드": p["code"], "수량": f"{p['quantity']:,.4g}" if p["quantity"] < 1 else f"{p['quantity']:,.0f}",
+              "평균단가": _avg(p, fx), "현재가": _price(p, fx), "매입(원)": f"{p['purchase']:,.0f}원",
+              "평가(원)": f"{p['eval']:,.0f}원", "손익(원)": f"{p['pl']:,.0f}원", "손익률": f"{p['pl_rate']:+.2f}%"}
+             for p in sorted(positions, key=lambda p: -p["eval"])],
+                      ["손익(원)", "손익률"]),
+            width="stretch", hide_index=True, key=f"pos_{label}",
+        )
+        if any(p["currency"] == "USD" and p["price"] for p in positions):
+            st.caption(f"미국 주식은 달러 시세 × 당일 원/달러 {fx:,.2f}원으로 환산한 값입니다 (손익은 달러 기준 매입가 대비).")
+        kinds: dict[str, float] = {}
+        for p in positions:
+            kinds[p["kind"]] = kinds.get(p["kind"], 0) + p["eval"]
+        holds = _holdings(positions)
+        left, right = st.columns(2)
+        fig = px.pie(names=list(kinds), values=list(kinds.values()), hole=0.45, title="자산군 비중")
+        fig.update_layout(height=320, margin=dict(t=40, b=0, l=0, r=0))
+        left.plotly_chart(fig, width="stretch", key=f"pie_{label}")
+        if holds:
+            names, vals = _pie_slices(holds)
+            fig = px.pie(names=names, values=vals, hole=0.45, title="종목별 비중 (주식·ETF·금·펀드)")
+            fig.update_layout(height=320, margin=dict(t=40, b=0, l=0, r=0))
+            right.plotly_chart(fig, width="stretch", key=f"pie_hold_{label}")
+        else:
+            right.caption("주식·ETF·금·펀드 보유가 없어 종목별 비중은 그리지 않습니다.")
+    _render_recent_trades(label, trades or [], fx)
 
 
 # 투자처 분류 (표시 순서 = 이 순서). 모든 보유 항목은 반드시 이 중 하나에 들어간다.
@@ -545,10 +580,13 @@ def render_daily_report() -> None:
     pos_by = {}
     for p in data["positions"]:
         pos_by.setdefault(p["account"], []).append(p)
+    trades_by = {}
+    for t in data.get("trades", []):
+        trades_by.setdefault(t["account"], []).append(t)
     tabs = st.tabs([a["label"] for a in accounts])
     for i, (tab, a) in enumerate(zip(tabs, accounts)):
         with tab:
-            _render_account(a["label"], a, pos_by.get(a["label"], []), i, fx)
+            _render_account(a["label"], a, pos_by.get(a["label"], []), i, fx, trades_by.get(a["label"], []))
 
     st.header("🔍 내 계좌 분석")
     _render_analysis(date, data)

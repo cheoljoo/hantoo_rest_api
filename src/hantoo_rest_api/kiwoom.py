@@ -120,23 +120,28 @@ def get_kiwoom_token(cfg: KiwoomConfig) -> str:
 
 def _post(token: str, api_id: str, body: dict, cont_key: str = "") -> tuple[dict, str, str]:
     """(응답 JSON, cont-yn, next-key)를 반환한다. return_code != 0이면 RuntimeError."""
-    resp = requests.post(
-        f"{BASE_URL}{_ACNT_PATH}",
-        headers={
-            "Content-Type": "application/json;charset=UTF-8",
-            "api-id": api_id,
-            "authorization": f"Bearer {token}",
-            "cont-yn": "Y" if cont_key else "",
-            "next-key": cont_key,
-        },
-        json=body,
-        timeout=15,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("return_code", 0) != 0:
-        raise RuntimeError(f"키움 {api_id} 실패: {data.get('return_msg')}")
-    return data, resp.headers.get("cont-yn", "N"), resp.headers.get("next-key", "")
+    for attempt in range(4):
+        resp = requests.post(
+            f"{BASE_URL}{_ACNT_PATH}",
+            headers={
+                "Content-Type": "application/json;charset=UTF-8",
+                "api-id": api_id,
+                "authorization": f"Bearer {token}",
+                "cont-yn": "Y" if cont_key else "",
+                "next-key": cont_key,
+            },
+            json=body,
+            timeout=15,
+        )
+        if resp.status_code == 429 and attempt < 3:
+            time.sleep(1.0 * (attempt + 1))
+            continue
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("return_code", 0) != 0:
+            raise RuntimeError(f"키움 {api_id} 실패: {data.get('return_msg')}")
+        return data, resp.headers.get("cont-yn", "N"), resp.headers.get("next-key", "")
+    raise RuntimeError(f"키움 {api_id} 429 재시도 초과")
 
 
 def _num(v) -> float:
@@ -251,9 +256,9 @@ def get_kiwoom_balance(cfg: KiwoomConfig, token: str | None = None) -> KiwoomBal
 
 
 def get_kiwoom_history(
-    cfg: KiwoomConfig, token: str | None = None, years: int = 10
+    cfg: KiwoomConfig, token: str | None = None, years: int = 10, *, days: int | None = None
 ) -> list[KiwoomRecord]:
-    """위탁종합거래내역(kt00015)을 최근 `years`년치 모아 최신순으로 반환한다.
+    """위탁종합거래내역(kt00015)을 최근 `years`년치(또는 `days`일치) 모아 최신순으로 반환한다.
 
     API가 1년 이내 기간만 받으므로 364일 창을 `years`번 거슬러 올라가며 조회하고,
     창마다 `cont-yn`/`next-key`로 끝까지 읽는다(창당 최대 50페이지).
@@ -262,8 +267,10 @@ def get_kiwoom_history(
     fmt = lambda d: d.strftime("%Y%m%d")
     end = dt.date.today()
     records: list[KiwoomRecord] = []
-    for _ in range(years):
-        start = end - dt.timedelta(days=_WINDOW_DAYS - 1)
+    windows = 1 if days is not None else years
+    for _ in range(windows):
+        span = (days if days is not None else _WINDOW_DAYS - 1)
+        start = end - dt.timedelta(days=span)
         body = {
             "strt_dt": fmt(start), "end_dt": fmt(end), "tp": "0", "stk_cd": "",
             "crnc_cd": "", "gds_tp": "0", "frgn_stex_code": "", "dmst_stex_tp": "%",
@@ -299,5 +306,62 @@ def get_kiwoom_history(
             cont_key = nxt
             time.sleep(0.2)
         end = start - dt.timedelta(days=1)
+    records.sort(key=lambda r: (r.date, r.time), reverse=True)
+    return records
+
+
+def get_kiwoom_executions(
+    cfg: KiwoomConfig, token: str | None = None, *, days: int = 4
+) -> list[KiwoomRecord]:
+    """계좌별주문체결내역상세(kt00007)로 최근 `days`일간의 체결 내역을 조회한다.
+
+    `kt00015`(위탁종합거래내역)는 D+2 결제 완료 후에만 올라오므로, 당일·전일(D+0/D+1)
+    미정산 체결을 즉시 확인하려면 이 API를 함께 조회해야 한다.
+    """
+    token = token or get_kiwoom_token(cfg)
+    end = dt.date.today()
+    records: list[KiwoomRecord] = []
+    for offset in range(days):
+        d = end - dt.timedelta(days=offset)
+        body = {
+            "ord_dt": d.strftime("%Y%m%d"),
+            "qry_tp": "1",
+            "stk_bond_tp": "0",
+            "sell_tp": "0",
+            "stk_cd": "",
+            "fr_ord_no": "",
+            "dmst_stex_tp": "%",
+        }
+        cont_key = ""
+        for _page in range(20):
+            data, cont, nxt = _post(token, "kt00007", body, cont_key)
+            for i in data.get("acnt_ord_cntr_prps_dtl") or []:
+                qty = _num(i.get("cntr_qty"))
+                if qty <= 0:
+                    continue
+                unit = _num(i.get("cntr_uv"))
+                io = i.get("io_tp_nm", "")
+                memo = "매수" if "매수" in io else ("매도" if "매도" in io else io)
+                records.append(
+                    KiwoomRecord(
+                        date=d,
+                        time=i.get("ord_tm", ""),
+                        kind="매매",
+                        memo=memo,
+                        io=io,
+                        code=_code(i.get("stk_cd", "")),
+                        name=i.get("stk_nm", ""),
+                        quantity=qty,
+                        unit_price=unit,
+                        amount=qty * unit,
+                        commission=0.0,
+                        settle_amount=0.0,
+                        balance=0.0,
+                    )
+                )
+            if cont != "Y" or not nxt:
+                break
+            cont_key = nxt
+            time.sleep(0.2)
     records.sort(key=lambda r: (r.date, r.time), reverse=True)
     return records

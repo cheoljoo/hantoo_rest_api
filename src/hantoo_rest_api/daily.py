@@ -13,7 +13,7 @@ import time
 from dotenv import find_dotenv, load_dotenv
 
 from . import daily_db
-from .daily_accounts import collect_accounts
+from .daily_accounts import collect_accounts, collect_recent_trades
 from .daily_analysis import analyze, compute_stats
 from .daily_prices import FX_SYMBOL, latest_closes, update_prices
 from .indicators import collect_indicators
@@ -57,8 +57,10 @@ def main() -> None:
         print("AI 분석...")
         analysis, engine, phase, name, reason = analyze(args.date, accounts, indicators, stats)
         print(f"  엔진 {engine}, 매크로 단계 {phase} {name}")
+    trades = collect_recent_trades(dt.date.fromisoformat(args.date), days=14, accounts=accounts)
+    print(f"최근 2주 거래내역: {len(trades)}건")
     daily_db.save_run(args.date, dt.datetime.now().isoformat(timespec="seconds"), accounts, indicators,
-                      stats, analysis, engine, phase, name, reason)
+                      stats, analysis, engine, phase, name, reason, trades=trades)
     print(f"저장 완료 {daily_db.DB_PATH} ({time.time() - t0:.0f}초)")
 
 
