@@ -248,6 +248,7 @@ def _render_recent_trades(label: str, trades: list[dict], fx: float) -> None:
 def _render_account(
     label: str, acct: dict, positions: list[dict], idx: int, fx: float,
     trades: list[dict] | None = None,
+    portfolio_positions: list[dict] | None = None,
 ) -> None:
     tab_marker(idx)
     if acct["error"]:
@@ -295,6 +296,170 @@ def _render_account(
         else:
             right.caption("주식·ETF·금·펀드 보유가 없어 종목별 비중은 그리지 않습니다.")
     _render_recent_trades(label, trades or [], fx)
+    if portfolio_positions is not None:
+        _render_portfolio_rebalance(label, portfolio_positions, fx)
+    elif label == "키움 연금저축(Old)":
+        st.subheader("🎯 목표 포트폴리오 점검 및 리밸런싱")
+        st.info("포트폴리오 비중·추가 불입금 계산은 **키움 연금저축(New)** 탭에서 New + Old 합산 기준으로 확인할 수 있습니다.")
+
+
+_PORTFOLIO_TARGETS_DEFAULT = [
+    ("나스닥", 0.25),
+    ("S&P500", 0.25),
+    ("채권", 0.28),
+    ("한국", 0.04),
+    ("차이나", 0.04),
+    ("기타", 0.14),
+]
+_PORTFOLIO_TARGETS_BY_ACCOUNT = {
+    "한투 DC": [
+        ("나스닥", 0.36),
+        ("S&P500", 0.30),
+        ("채권", 0.30),
+        ("한국", 0.04),
+        ("차이나", 0.00),
+        ("기타", 0.00),
+    ],
+    "키움 연금저축(New)": [
+        ("나스닥", 0.30),
+        ("S&P500", 0.30),
+        ("채권", 0.28),
+        ("한국", 0.04),
+        ("차이나", 0.04),
+        ("기타", 0.04),
+    ],
+    "한투 ISA": [
+        ("나스닥", 0.20),
+        ("S&P500", 0.20),
+        ("채권", 0.38),
+        ("한국", 0.20),
+        ("차이나", 0.01),
+        ("기타", 0.01),
+    ],
+}
+
+
+def _is_cash_or_cd(p: dict) -> bool:
+    name = p["name"].upper()
+    return p["kind"] == "현금" or "CD금리" in name or "예수금" in name
+
+
+def _portfolio_cat(p: dict) -> str:
+    if "200TR" in p["name"].upper().replace(" ", ""):
+        return "한국"
+    b = _bucket(p)
+    if b == "나스닥(반도체 포함)":
+        return "나스닥"
+    if b == "S&P500":
+        return "S&P500"
+    if b in ("국채", "회사채"):
+        return "채권"
+    if b == "한국주식":
+        return "한국"
+    if b == "중국주식":
+        return "차이나"
+    return "기타"
+
+
+def _render_portfolio_rebalance(label: str, positions: list[dict], fx: float) -> None:
+    st.subheader("🎯 목표 포트폴리오 점검 및 리밸런싱")
+    if label == "키움 연금저축(New)":
+        st.caption("키움 연금저축(New) + 키움 연금저축(Old) 합산 기준 · KODEX CD금리액티브와 예수금은 전체 금액 및 채권에서 제외합니다.")
+    else:
+        st.caption("KODEX CD금리액티브와 예수금은 전체 금액 및 채권에서 제외합니다.")
+    targets = _PORTFOLIO_TARGETS_BY_ACCOUNT.get(label, _PORTFOLIO_TARGETS_DEFAULT)
+
+    cash_cd_total = sum(p["eval"] for p in positions if _is_cash_or_cd(p))
+    invested_positions = [p for p in positions if not _is_cash_or_cd(p)]
+    invested_total = sum(p["eval"] for p in invested_positions)
+    account_total = invested_total + cash_cd_total
+    max_add = max(0, int(cash_cd_total))
+
+    applied_key = f"pf_applied_{label}"
+    default_val = min(int(st.session_state.get(applied_key, 0)), max_add)
+    c_in, c_btn, c_gold, c_net = st.columns([2, 1, 1.5, 1.5])
+    add_input = c_in.number_input(
+        f"추가 반영 금액 (원 · 최대 {max_add:,.0f}원)",
+        min_value=0,
+        max_value=max_add,
+        value=default_val,
+        step=100_000,
+        format="%d",
+        key=f"pf_in_{label}",
+    )
+    c_btn.markdown("<div style='height:1.75rem'></div>", unsafe_allow_html=True)
+    if c_btn.button("계산", key=f"pf_btn_{label}"):
+        st.session_state[applied_key] = min(int(add_input), max_add)
+
+    applied = min(int(st.session_state.get(applied_key, 0)), max_add)
+    gold_amt = applied * 0.1
+    port_add = applied * 0.9
+    c_gold.metric("금 적립 (1/10)", f"{gold_amt:,.0f}원")
+    c_net.metric("포트폴리오 반영 (9/10)", f"{port_add:,.0f}원")
+
+    cat_eval: dict[str, float] = {name: 0.0 for name, _ in targets}
+    rep_pos: dict[str, dict] = {}
+    for p in invested_positions:
+        cat = _portfolio_cat(p)
+        cat_eval[cat] += p["eval"]
+        if p["price"] > 0:
+            prev = rep_pos.get(cat)
+            if prev is None or p["eval"] > prev["eval"]:
+                rep_pos[cat] = p
+
+    new_total = invested_total + port_add
+    if new_total <= 0:
+        st.info("KODEX CD·예수금을 제외한 평가금액이 없어 포트폴리오를 계산할 수 없습니다.")
+        return
+
+    rows = []
+    max_gap = 0.0
+    for cat, w in targets:
+        cur = cat_eval[cat]
+        cur_pct = (cur / invested_total * 100) if invested_total else 0.0
+        tgt = new_total * w
+        diff = tgt - cur
+        gap_pp = cur_pct - w * 100
+        max_gap = max(max_gap, abs(gap_pp))
+        rep = rep_pos.get(cat)
+        if rep:
+            unit_krw = rep["price"] * fx if rep["currency"] == "USD" and fx else rep["price"]
+            shares = round(diff / unit_krw) if unit_krw > 0 else 0
+            if shares > 0:
+                action = f"{rep['name']} +{shares:,}주 (현재가 {unit_krw:,.0f}원)"
+            elif shares < 0:
+                action = f"{rep['name']} {shares:,}주 (현재가 {unit_krw:,.0f}원)"
+            else:
+                action = f"{rep['name']} 유지 (0주)"
+        else:
+            action = f"보유 종목 없음 ({diff:+,.0f}원)"
+        rows.append({
+            "분류": cat,
+            "목표 비중": f"{w * 100:.0f}%",
+            "현재 평가금액": f"{cur:,.0f}원",
+            "현재 비중": f"{cur_pct:.1f}%",
+            "괴리(%p)": f"{gap_pp:+.1f}%p",
+            "목표 금액": f"{tgt:,.0f}원",
+            "차이(원)": f"{diff:+,.0f}원",
+            "매수(+)/매도(-) 주수": action,
+        })
+
+    status = (
+        f"✅ 양호 (최대 {max_gap:.1f}%p)" if max_gap <= 3.0
+        else f"⚠️ 소폭 이탈 (최대 {max_gap:.1f}%p)" if max_gap <= 5.0
+        else f"🔄 리밸런싱 필요 (최대 {max_gap:.1f}%p)"
+    )
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("현재 총액", f"{account_total:,.0f}원")
+    m2.metric("CD·예수금 제외 금액", f"{invested_total:,.0f}원")
+    m3.metric("KODEX CD + 예수금", f"{cash_cd_total:,.0f}원")
+    m4.metric("추가 반영 후 총액", f"{new_total:,.0f}원", f"+{port_add:,.0f}원" if port_add else None)
+    m5.metric("포트폴리오 상태", status)
+
+    st.dataframe(
+        styled_pl(rows, ["괴리(%p)", "차이(원)"]),
+        width="stretch", hide_index=True, key=f"pf_tbl_{label}",
+    )
 
 
 # 투자처 분류 (표시 순서 = 이 순서). 모든 보유 항목은 반드시 이 중 하나에 들어간다.
@@ -584,9 +749,16 @@ def render_daily_report() -> None:
     for t in data.get("trades", []):
         trades_by.setdefault(t["account"], []).append(t)
     tabs = st.tabs([a["label"] for a in accounts])
+    kiwoom_combined = pos_by.get("키움 연금저축(New)", []) + pos_by.get("키움 연금저축(Old)", [])
     for i, (tab, a) in enumerate(zip(tabs, accounts)):
+        lbl = a["label"]
+        pf_pos = (
+            kiwoom_combined if lbl == "키움 연금저축(New)"
+            else pos_by.get(lbl, []) if lbl in ("한투 DC", "한투 ISA")
+            else None
+        )
         with tab:
-            _render_account(a["label"], a, pos_by.get(a["label"], []), i, fx, trades_by.get(a["label"], []))
+            _render_account(lbl, a, pos_by.get(lbl, []), i, fx, trades_by.get(lbl, []), pf_pos)
 
     st.header("🔍 내 계좌 분석")
     _render_analysis(date, data)
