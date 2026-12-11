@@ -245,10 +245,101 @@ def _render_recent_trades(label: str, trades: list[dict], fx: float) -> None:
         st.caption("※ 금현물은 체결 API가 지원되지 않아 전일 대비 보유 수량(추정)·매입원금 증감으로 계산했습니다.")
 
 
+def _prev_price_map(prev_rows: list[dict]) -> dict[tuple[str | None, str], float]:
+    out: dict[tuple[str | None, str], float] = {}
+    for r in prev_rows:
+        pr = r.get("price") or 0.0
+        if pr <= 0:
+            continue
+        if r.get("code"):
+            out[(r["account"], r["code"])] = pr
+            out.setdefault((None, r["code"]), pr)
+        if r.get("name"):
+            out[(r["account"], r["name"])] = pr
+            out.setdefault((None, r["name"]), pr)
+    return out
+
+
+def _prev_diff(p: dict, prev_prices: dict[tuple[str | None, str], float]) -> tuple[str, str]:
+    cur = p.get("price") or 0.0
+    if cur <= 0:
+        return "-", "-"
+    acct = p.get("account")
+    prev = (
+        (prev_prices.get((acct, p["code"])) if p.get("code") else None)
+        or prev_prices.get((acct, p["name"]))
+        or (prev_prices.get((None, p["code"])) if p.get("code") else None)
+        or prev_prices.get((None, p["name"]))
+    )
+    if not prev or prev <= 0:
+        return "-", "-"
+    diff = cur - prev
+    pct = diff / prev * 100
+    if p.get("currency") == "USD":
+        diff_s = f"+${diff:,.2f}" if diff > 0 else (f"-${abs(diff):,.2f}" if diff < 0 else "$0.00")
+    else:
+        diff_s = f"{diff:+,.0f}원" if round(diff) != 0 else "0원"
+    return diff_s, f"{pct:+.2f}%"
+
+
+def _cash_breakdown(positions: list[dict]) -> tuple[float, float]:
+    """(KODEX CD금리 등 CD 합계, 순수 예수금·현금 합계) 반환."""
+    cd = sum(p["eval"] for p in positions if "CD금리" in p["name"].upper())
+    cash = sum(p["eval"] for p in positions if _is_cash_or_cd(p) and "CD금리" not in p["name"].upper())
+    return cd, cash
+
+
+def _cash_metric_label(title: str, cd: float, cash: float) -> str:
+    return f"{title}  \nCD:{cd:,.0f}+현금:{cash:,.0f}"
+
+
+def _render_dividends_and_cashflow(
+    label: str, broker: str, divs: list[dict], cf: dict | None
+) -> None:
+    st.subheader("💰 배당·분배금 및 현금 입출금")
+    cf = cf or {"in_sum": 0.0, "in_cnt": 0, "out_sum": 0.0, "out_cnt": 0}
+    if not divs and cf["in_cnt"] == 0 and cf["out_cnt"] == 0:
+        if broker in ("한투", "토스"):
+            st.caption(f"{broker} Open API는 배당금·입출금 내역 조회를 지원하지 않습니다. ({broker} 앱/HTS에서 확인 가능)")
+        elif broker == "미래에셋":
+            st.caption("수동 원장(mirae.csv)에 기록된 배당·입출금 내역이 없습니다.")
+        else:
+            st.caption("기록된 배당·분배금 및 현금 입출금 내역이 없습니다.")
+        return
+
+    total_div = sum(d["amount"] for d in divs)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("배당·분배금 총 입금", f"{total_div:,.0f}원", f"{len(divs)}건" if divs else None)
+    m2.metric("현금 총 입금", f"{cf['in_sum']:,.0f}원", f"{cf['in_cnt']}건" if cf["in_cnt"] else None)
+    m3.metric("현금 총 출금", f"{cf['out_sum']:,.0f}원", f"{cf['out_cnt']}건" if cf["out_cnt"] else None)
+    m4.metric("순 입출금 (입금-출금)", f"{cf['in_sum'] - cf['out_sum']:+,.0f}원")
+
+    if divs:
+        st.dataframe(
+            [
+                {
+                    "입금일": d["pay_date"],
+                    "구분": d["kind"],
+                    "종목": d["name"] or "-",
+                    "코드": d["code"] or "-",
+                    "입금액": f"{d['amount']:,.0f}원",
+                }
+                for d in divs
+            ],
+            width="stretch",
+            height=min(260, 38 + 35 * len(divs)),
+            hide_index=True,
+            key=f"divs_{label}",
+        )
+
+
 def _render_account(
     label: str, acct: dict, positions: list[dict], idx: int, fx: float,
     trades: list[dict] | None = None,
     portfolio_positions: list[dict] | None = None,
+    prev_prices: dict[tuple[str | None, str], float] | None = None,
+    divs: list[dict] | None = None,
+    cf: dict | None = None,
 ) -> None:
     tab_marker(idx)
     if acct["error"]:
@@ -258,7 +349,8 @@ def _render_account(
     c1.metric("총평가", _won(acct["total"]))
     c2.metric("평가손익", _won(acct["pl"]), pct_delta(acct["pl"], acct["purchase"]))
     c3.metric("매입금액", _won(acct["purchase"]))
-    c4.metric("예수금·현금", _won(acct["cash"]))
+    cd_amt, cash_only = _cash_breakdown(positions)
+    c4.metric(_cash_metric_label("예수금·현금", cd_amt, cash_only), _won(acct["cash"]))
     c5.metric("채권 (매수금액)", _won(acct["bond"]))
     sp = _stock_pl(positions)
     d1, d2, d3 = st.columns(3)
@@ -270,12 +362,20 @@ def _render_account(
     if not positions:
         st.info("보유 항목이 없습니다.")
     else:
+        pmap = prev_prices or {}
+        pos_rows = []
+        for p in sorted(positions, key=lambda p: -p["eval"]):
+            diff_s, pct_s = _prev_diff(p, pmap)
+            pos_rows.append({
+                "구분": p["kind"], "종목": p["name"], "코드": p["code"],
+                "수량": f"{p['quantity']:,.4g}" if p["quantity"] < 1 else f"{p['quantity']:,.0f}",
+                "평균단가": _avg(p, fx), "현재가": _price(p, fx),
+                "전일대비": diff_s, "등락률": pct_s,
+                "매입(원)": f"{p['purchase']:,.0f}원", "평가(원)": f"{p['eval']:,.0f}원",
+                "손익(원)": f"{p['pl']:,.0f}원", "손익률": f"{p['pl_rate']:+.2f}%",
+            })
         st.dataframe(
-            styled_pl([{"구분": p["kind"], "종목": p["name"], "코드": p["code"], "수량": f"{p['quantity']:,.4g}" if p["quantity"] < 1 else f"{p['quantity']:,.0f}",
-              "평균단가": _avg(p, fx), "현재가": _price(p, fx), "매입(원)": f"{p['purchase']:,.0f}원",
-              "평가(원)": f"{p['eval']:,.0f}원", "손익(원)": f"{p['pl']:,.0f}원", "손익률": f"{p['pl_rate']:+.2f}%"}
-             for p in sorted(positions, key=lambda p: -p["eval"])],
-                      ["손익(원)", "손익률"]),
+            styled_pl(pos_rows, ["전일대비", "등락률", "손익(원)", "손익률"]),
             width="stretch", hide_index=True, key=f"pos_{label}",
         )
         if any(p["currency"] == "USD" and p["price"] for p in positions):
@@ -296,6 +396,7 @@ def _render_account(
         else:
             right.caption("주식·ETF·금·펀드 보유가 없어 종목별 비중은 그리지 않습니다.")
     _render_recent_trades(label, trades or [], fx)
+    _render_dividends_and_cashflow(label, acct.get("broker", ""), divs or [], cf)
     if portfolio_positions is not None:
         _render_portfolio_rebalance(label, portfolio_positions, fx)
     elif label == "키움 연금저축(Old)":
@@ -369,7 +470,8 @@ def _render_portfolio_rebalance(label: str, positions: list[dict], fx: float) ->
         st.caption("KODEX CD금리액티브와 예수금은 전체 금액 및 채권에서 제외합니다.")
     targets = _PORTFOLIO_TARGETS_BY_ACCOUNT.get(label, _PORTFOLIO_TARGETS_DEFAULT)
 
-    cash_cd_total = sum(p["eval"] for p in positions if _is_cash_or_cd(p))
+    cd_amt, cash_only = _cash_breakdown(positions)
+    cash_cd_total = cd_amt + cash_only
     invested_positions = [p for p in positions if not _is_cash_or_cd(p)]
     invested_total = sum(p["eval"] for p in invested_positions)
     account_total = invested_total + cash_cd_total
@@ -452,7 +554,7 @@ def _render_portfolio_rebalance(label: str, positions: list[dict], fx: float) ->
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("현재 총액", f"{account_total:,.0f}원")
     m2.metric("CD·예수금 제외 금액", f"{invested_total:,.0f}원")
-    m3.metric("KODEX CD + 예수금", f"{cash_cd_total:,.0f}원")
+    m3.metric(_cash_metric_label("KODEX CD + 예수금", cd_amt, cash_only), f"{cash_cd_total:,.0f}원")
     m4.metric("추가 반영 후 총액", f"{new_total:,.0f}원", f"+{port_add:,.0f}원" if port_add else None)
     m5.metric("포트폴리오 상태", status)
 
@@ -648,7 +750,8 @@ def _render_analysis(date: str, data: dict) -> None:
     delta = f"{s['change']:+,.0f}원 ({s['change_pct']:+.2f}%) vs {s['prev_date']}" if "change" in s else None
     c1.metric("총자산", _won(s["total"]), delta)
     c2.metric("평가손익 (미래에셋 제외 매입 대비)", _won(s["pl"]), f"{s['pl_rate']:+.2f}%")
-    c3.metric("현금 비중", f"{s['cash_ratio']:.1f}%")
+    all_cd, all_cash = _cash_breakdown(data["positions"])
+    c3.metric(_cash_metric_label("현금 비중", all_cd, all_cash), f"{s['cash_ratio']:.1f}%", f"합 {all_cd + all_cash:,.0f}원")
     c4.metric("달러 자산 비중", f"{s['usd_ratio']:.1f}%")
     _render_change(date)
     c1, c2, c3 = st.columns(3)
@@ -745,9 +848,14 @@ def render_daily_report() -> None:
     pos_by = {}
     for p in data["positions"]:
         pos_by.setdefault(p["account"], []).append(p)
+    recent_trades = daily_db.load_recent_trades(date, days=14) or data.get("trades", [])
     trades_by = {}
-    for t in data.get("trades", []):
+    for t in recent_trades:
         trades_by.setdefault(t["account"], []).append(t)
+    divs_by = daily_db.load_dividends(as_of=date)
+    cf_by = daily_db.load_cashflow_summary(as_of=date)
+    _, prev_pos_rows = daily_db.previous_positions(date)
+    prev_prices = _prev_price_map(prev_pos_rows)
     tabs = st.tabs([a["label"] for a in accounts])
     kiwoom_combined = pos_by.get("키움 연금저축(New)", []) + pos_by.get("키움 연금저축(Old)", [])
     for i, (tab, a) in enumerate(zip(tabs, accounts)):
@@ -758,7 +866,11 @@ def render_daily_report() -> None:
             else None
         )
         with tab:
-            _render_account(lbl, a, pos_by.get(lbl, []), i, fx, trades_by.get(lbl, []), pf_pos)
+            _render_account(
+                lbl, a, pos_by.get(lbl, []), i, fx,
+                trades_by.get(lbl, []), pf_pos, prev_prices,
+                divs_by.get(lbl, []), cf_by.get(lbl),
+            )
 
     st.header("🔍 내 계좌 분석")
     _render_analysis(date, data)

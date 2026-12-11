@@ -251,6 +251,7 @@ def _trade_row(
     quantity: float,
     price: float,
     amount: float,
+    source: str = "",
 ) -> dict:
     return {
         "account": account,
@@ -263,6 +264,7 @@ def _trade_row(
         "quantity": quantity,
         "price": price,
         "amount": amount,
+        "source": source,
     }
 
 
@@ -303,38 +305,60 @@ def _infer_gold_trades(
         unit = amt / qty if qty else 0.0
         out.append(_trade_row(
             "한투 금현물", d, "", side, cur["name"], "", "KRW", qty, unit, amt,
+            source="gold_snap",
         ))
     return out
 
 
-def collect_recent_trades(
-    as_of: dt.date | None = None, days: int = 14, accounts: list[dict] | None = None
-) -> list[dict]:
-    """`as_of` 기준 최근 `days`일(기본 2주) 동안의 모든 계좌 체결/매매 내역을 모은다."""
+_DIVIDEND_KEYWORDS = ("배당", "분배금", "이자")
+
+
+def sync_history(
+    as_of: dt.date | None = None, accounts: list[dict] | None = None
+) -> tuple[int, int]:
+    """모든 계좌의 거래·배당·입출금 이력을 DB에 증분 저장한다.
+
+    계좌별 DB 마지막 날짜가 없으면 최초 1회 전체 기간을 가져오고,
+    이미 있으면 마지막 날짜 이후 부족분만 조회해 중복 없이 추가한다.
+    """
     end = as_of or dt.date.today()
-    cutoff = end - dt.timedelta(days=days)
-    out: list[dict] = []
+    last_t = daily_db.last_trade_dates()
+    last_d = daily_db.last_dividend_dates()
+    last_c = daily_db.last_cashflow_dates()
+    trade_rows: list[dict] = []
+    div_rows: list[dict] = []
+    cf_rows: list[dict] = []
 
     for c in load_configs():
         try:
             token = get_access_token(c)
         except Exception:
             continue
+        prev_t = last_t.get(c.display_label)
+        if prev_t:
+            gap_days = max((end - dt.date.fromisoformat(prev_t)).days + 3, 14)
+            kis_years = 1 if gap_days <= 360 else min(15, gap_days // 360 + 1)
+            ovs_days = gap_days
+        else:
+            kis_years = 15
+            ovs_days = 365 * 5
         try:
-            for r in get_full_executions(c, token, years=1):
-                if cutoff <= r.date <= end:
-                    out.append(_trade_row(
+            for r in get_full_executions(c, token, years=kis_years):
+                if r.date <= end:
+                    trade_rows.append(_trade_row(
                         c.display_label, r.date, r.time, r.side,
                         r.stock_name, r.stock_code, "KRW", r.quantity, r.price, r.amount,
+                        source="kis_ccld",
                     ))
         except Exception:
             pass
         try:
-            for r in get_overseas_executions(c, token, days=days):
-                if cutoff <= r.date <= end:
-                    out.append(_trade_row(
+            for r in get_overseas_executions(c, token, days=ovs_days):
+                if r.date <= end:
+                    trade_rows.append(_trade_row(
                         c.display_label, r.date, "", r.side,
                         r.name, r.code, r.currency or "USD", r.quantity, r.price, r.amount,
+                        source="kis_ovs",
                     ))
         except Exception:
             pass
@@ -342,22 +366,58 @@ def collect_recent_trades(
     for kcfg in load_kiwoom_configs():
         label = f"키움 {kcfg.display_label}"
         try:
-            settled = [r for r in get_kiwoom_history(kcfg, days=days) if r.is_trade and cutoff <= r.date <= end]
-            recent = [r for r in get_kiwoom_executions(kcfg, days=min(days + 1, 5)) if cutoff <= r.date <= end]
-            seen_kw: set[tuple] = set()
-            for r in settled + recent:
-                side = r.memo or r.kind
-                norm_side = "매수" if "매수" in side else ("매도" if "매도" in side else side)
-                key = (r.date.isoformat(), r.code, norm_side, float(r.quantity))
-                if key in seen_kw:
+            pt, pd, pc = last_t.get(label), last_d.get(label), last_c.get(label)
+            if pt and pd and pc:
+                since = min(dt.date.fromisoformat(pt), dt.date.fromisoformat(pd), dt.date.fromisoformat(pc))
+                gap_days = max((end - since).days + 4, 14)
+                hist = (
+                    get_kiwoom_history(kcfg, days=gap_days)
+                    if gap_days <= 360
+                    else get_kiwoom_history(kcfg, years=min(10, gap_days // 360 + 1))
+                )
+            else:
+                hist = get_kiwoom_history(kcfg, years=10)
+            for r in hist:
+                if r.date > end:
                     continue
-                seen_kw.add(key)
-                out.append(_trade_row(
-                    label, r.date, r.time, side,
-                    r.name, r.code, "KRW", r.quantity, r.unit_price, r.amount,
-                ))
+                if r.is_trade:
+                    trade_rows.append(_trade_row(
+                        label, r.date, r.time, r.memo or r.kind,
+                        r.name, r.code, "KRW", r.quantity, r.unit_price, r.amount,
+                        source="kt00015",
+                    ))
+                elif any(k in (r.memo + r.kind) for k in _DIVIDEND_KEYWORDS):
+                    div_rows.append({
+                        "account": label,
+                        "pay_date": r.date.isoformat(),
+                        "kind": r.memo or r.kind,
+                        "name": r.name,
+                        "code": r.code,
+                        "currency": "KRW",
+                        "amount": r.amount,
+                        "settle_amount": r.settle_amount,
+                        "balance": r.balance,
+                    })
+                elif r.io in ("입금", "출금") or any(k in (r.memo + r.kind) for k in ("이체", "입금", "출금")):
+                    direction = "출금" if "출금" in (r.io + r.memo) else "입금"
+                    cf_rows.append({
+                        "account": label,
+                        "event_date": r.date.isoformat(),
+                        "direction": direction,
+                        "kind": r.kind,
+                        "memo": r.memo,
+                        "amount": r.amount,
+                        "balance": r.balance,
+                    })
+            for r in get_kiwoom_executions(kcfg, days=4):
+                if r.date <= end:
+                    trade_rows.append(_trade_row(
+                        label, r.date, r.time, r.memo or r.kind,
+                        r.name, r.code, "KRW", r.quantity, r.unit_price, r.amount,
+                        source="kt00007",
+                    ))
         except Exception as e:
-            print(f"[trades] {label} 조회 실패: {e}", file=sys.stderr)
+            print(f"[sync] {label} 조회 실패: {e}", file=sys.stderr)
 
     tcfg = load_toss_config()
     if tcfg:
@@ -365,30 +425,57 @@ def collect_recent_trades(
             ttok = get_toss_token(tcfg)
             acct = get_toss_account(tcfg, ttok)
             for o in get_toss_orders(tcfg, ttok, acct.seq):
-                if o.status == "FILLED" and cutoff <= o.ordered_at.date() <= end:
-                    out.append(_trade_row(
+                if o.status == "FILLED" and o.ordered_at.date() <= end:
+                    trade_rows.append(_trade_row(
                         tcfg.display_label, o.ordered_at.date(), o.ordered_at.strftime("%H:%M:%S"),
                         "매수" if o.side == "BUY" else "매도",
                         o.symbol, o.symbol, o.currency or "KRW",
                         o.filled_quantity, o.avg_fill_price, o.filled_amount,
+                        source="toss",
                     ))
         except Exception as e:
-            print(f"[trades] {tcfg.display_label} 조회 실패: {e}", file=sys.stderr)
+            print(f"[sync] {tcfg.display_label} 조회 실패: {e}", file=sys.stderr)
 
     for r in load_ledger():
-        if not r.quantity:
-            continue
         try:
             d = dt.date.fromisoformat(r.date.replace(".", "-"))
         except ValueError:
             continue
-        if cutoff <= d <= end:
-            out.append(_trade_row(
+        if d > end:
+            continue
+        if any(k in (r.kind + r.name + r.category) for k in _DIVIDEND_KEYWORDS):
+            div_rows.append({
+                "account": "미래에셋 (수동)",
+                "pay_date": d.isoformat(),
+                "kind": r.kind,
+                "name": r.name,
+                "code": r.ticker,
+                "currency": "USD" if r.currency == "달러" else "KRW",
+                "amount": abs(r.total),
+                "settle_amount": abs(r.total),
+                "balance": 0.0,
+            })
+        elif r.quantity:
+            trade_rows.append(_trade_row(
                 "미래에셋 (수동)", d, "", "매수" if r.quantity > 0 else "매도",
                 r.name, r.ticker, "USD" if r.currency == "달러" else "KRW",
                 abs(r.quantity), r.price, abs(r.total),
+                source="mirae",
             ))
 
-    out.extend(_infer_gold_trades(end, days, accounts))
-    out.sort(key=lambda t: (t["trade_date"], t["trade_time"]), reverse=True)
-    return out
+    gold_days = 365 if "한투 금현물" not in last_t else 14
+    trade_rows.extend(_infer_gold_trades(end, gold_days, accounts))
+
+    added_t = daily_db.upsert_trade_history(trade_rows)
+    added_d = daily_db.upsert_dividend_history(div_rows)
+    daily_db.upsert_cashflow_history(cf_rows)
+    return added_t, added_d
+
+
+def collect_recent_trades(
+    as_of: dt.date | None = None, days: int = 14, accounts: list[dict] | None = None
+) -> list[dict]:
+    """`as_of` 기준 최근 `days`일(기본 2주) 거래내역. DB 증분 동기화 후 DB에서 읽어 반환한다."""
+    end = as_of or dt.date.today()
+    sync_history(end, accounts=accounts)
+    return daily_db.load_recent_trades(end.isoformat(), days=days)

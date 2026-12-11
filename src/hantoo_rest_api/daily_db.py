@@ -46,6 +46,25 @@ CREATE TABLE IF NOT EXISTS trades (
   name TEXT, code TEXT, currency TEXT, quantity REAL, price REAL, amount REAL
 );
 CREATE INDEX IF NOT EXISTS trades_date ON trades(date, account);
+CREATE TABLE IF NOT EXISTS trade_history (
+  account TEXT, trade_date TEXT, trade_time TEXT, side TEXT,
+  name TEXT, code TEXT, currency TEXT, quantity REAL, price REAL, amount REAL,
+  source TEXT DEFAULT '',
+  UNIQUE(account, trade_date, trade_time, side, code, name, quantity, amount)
+);
+CREATE INDEX IF NOT EXISTS th_acct_date ON trade_history(account, trade_date DESC);
+CREATE TABLE IF NOT EXISTS dividend_history (
+  account TEXT, pay_date TEXT, kind TEXT, name TEXT, code TEXT,
+  currency TEXT DEFAULT 'KRW', amount REAL, settle_amount REAL, balance REAL,
+  UNIQUE(account, pay_date, kind, code, name, amount)
+);
+CREATE INDEX IF NOT EXISTS dh_acct_date ON dividend_history(account, pay_date DESC);
+CREATE TABLE IF NOT EXISTS cashflow_history (
+  account TEXT, event_date TEXT, direction TEXT, kind TEXT, memo TEXT,
+  amount REAL, balance REAL,
+  UNIQUE(account, event_date, direction, kind, memo, amount, balance)
+);
+CREATE INDEX IF NOT EXISTS cf_acct_date ON cashflow_history(account, event_date DESC);
 """
 
 
@@ -118,6 +137,63 @@ def load_run(date: str, path: Path = DB_PATH) -> dict | None:
     return out
 
 
+def last_cashflow_dates(path: Path = DB_PATH) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    con = connect(path)
+    out = {r["account"]: r["d"] for r in con.execute(
+        "SELECT account, MAX(event_date) d FROM cashflow_history GROUP BY account"
+    )}
+    con.close()
+    return out
+
+
+def upsert_cashflow_history(rows: list[dict], path: Path = DB_PATH) -> int:
+    if not rows:
+        return 0
+    con = connect(path)
+    before = con.total_changes
+    with con:
+        for r in rows:
+            con.execute(
+                "INSERT OR IGNORE INTO cashflow_history VALUES (?,?,?,?,?,?,?)",
+                (
+                    r["account"], r["event_date"], r["direction"], r["kind"],
+                    r.get("memo", ""), r["amount"], r.get("balance", 0.0),
+                ),
+            )
+    added = con.total_changes - before
+    con.close()
+    return added
+
+
+def load_cashflow_summary(as_of: str | None = None, path: Path = DB_PATH) -> dict[str, dict]:
+    """계좌별 현금 입금·출금 총합과 건수를 반환한다."""
+    if not path.exists():
+        return {}
+    con = connect(path)
+    sql = (
+        "SELECT account, direction, COUNT(*) cnt, COALESCE(SUM(amount), 0) total "
+        "FROM cashflow_history"
+    )
+    params: tuple = ()
+    if as_of:
+        sql += " WHERE event_date<=?"
+        params = (as_of,)
+    sql += " GROUP BY account, direction"
+    out: dict[str, dict] = {}
+    for r in con.execute(sql, params):
+        entry = out.setdefault(r["account"], {"in_sum": 0.0, "in_cnt": 0, "out_sum": 0.0, "out_cnt": 0})
+        if r["direction"] == "출금":
+            entry["out_sum"] = float(r["total"])
+            entry["out_cnt"] = int(r["cnt"])
+        else:
+            entry["in_sum"] = float(r["total"])
+            entry["in_cnt"] = int(r["cnt"])
+    con.close()
+    return out
+
+
 def total_history(path: Path = DB_PATH) -> list[dict]:
     """날짜별 총자산·계좌별 합계 (추이 차트용)."""
     if not path.exists():
@@ -142,6 +218,20 @@ def previous_run(date: str, path: Path = DB_PATH) -> dict | None:
     return {"date": run["date"], "total": run["total"], "accounts": accts}
 
 
+def previous_positions(date: str, path: Path = DB_PATH) -> tuple[str | None, list[dict]]:
+    """`date` 직전 실행의 보유 항목 전체. 종목별 전일 대비 등락 계산용."""
+    if not path.exists():
+        return None, []
+    con = connect(path)
+    run = con.execute("SELECT date FROM runs WHERE date<? ORDER BY date DESC LIMIT 1", (date,)).fetchone()
+    if not run:
+        con.close()
+        return None, []
+    rows = [dict(r) for r in con.execute("SELECT * FROM positions WHERE date=?", (run["date"],))]
+    con.close()
+    return run["date"], rows
+
+
 # ── 종목·시세 (차트용). 보유/과거 보유 종목의 일봉 종가를 필요한 만큼만 증분 갱신한다 ──
 
 
@@ -162,6 +252,63 @@ def upsert_securities(rows: list[dict], date: str, path: Path = DB_PATH) -> None
 def last_price_dates(path: Path = DB_PATH) -> dict[str, str]:
     con = connect(path)
     out = {r["symbol"]: r["d"] for r in con.execute("SELECT symbol, MAX(date) d FROM prices GROUP BY symbol")}
+    con.close()
+    return out
+
+
+def last_cashflow_dates(path: Path = DB_PATH) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    con = connect(path)
+    out = {r["account"]: r["d"] for r in con.execute(
+        "SELECT account, MAX(event_date) d FROM cashflow_history GROUP BY account"
+    )}
+    con.close()
+    return out
+
+
+def upsert_cashflow_history(rows: list[dict], path: Path = DB_PATH) -> int:
+    if not rows:
+        return 0
+    con = connect(path)
+    before = con.total_changes
+    with con:
+        for r in rows:
+            con.execute(
+                "INSERT OR IGNORE INTO cashflow_history VALUES (?,?,?,?,?,?,?)",
+                (
+                    r["account"], r["event_date"], r["direction"], r["kind"],
+                    r.get("memo", ""), r["amount"], r.get("balance", 0.0),
+                ),
+            )
+    added = con.total_changes - before
+    con.close()
+    return added
+
+
+def load_cashflow_summary(as_of: str | None = None, path: Path = DB_PATH) -> dict[str, dict]:
+    """계좌별 현금 입금·출금 총합과 건수를 반환한다."""
+    if not path.exists():
+        return {}
+    con = connect(path)
+    sql = (
+        "SELECT account, direction, COUNT(*) cnt, COALESCE(SUM(amount), 0) total "
+        "FROM cashflow_history"
+    )
+    params: tuple = ()
+    if as_of:
+        sql += " WHERE event_date<=?"
+        params = (as_of,)
+    sql += " GROUP BY account, direction"
+    out: dict[str, dict] = {}
+    for r in con.execute(sql, params):
+        entry = out.setdefault(r["account"], {"in_sum": 0.0, "in_cnt": 0, "out_sum": 0.0, "out_cnt": 0})
+        if r["direction"] == "출금":
+            entry["out_sum"] = float(r["total"])
+            entry["out_cnt"] = int(r["cnt"])
+        else:
+            entry["in_sum"] = float(r["total"])
+            entry["in_cnt"] = int(r["cnt"])
     con.close()
     return out
 
@@ -195,6 +342,63 @@ def load_prices(symbol: str, path: Path = DB_PATH) -> list[tuple[str, float]]:
 def known_securities(path: Path = DB_PATH) -> set[str]:
     con = connect(path)
     out = {r["symbol"] for r in con.execute("SELECT symbol FROM securities")}
+    con.close()
+    return out
+
+
+def last_cashflow_dates(path: Path = DB_PATH) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    con = connect(path)
+    out = {r["account"]: r["d"] for r in con.execute(
+        "SELECT account, MAX(event_date) d FROM cashflow_history GROUP BY account"
+    )}
+    con.close()
+    return out
+
+
+def upsert_cashflow_history(rows: list[dict], path: Path = DB_PATH) -> int:
+    if not rows:
+        return 0
+    con = connect(path)
+    before = con.total_changes
+    with con:
+        for r in rows:
+            con.execute(
+                "INSERT OR IGNORE INTO cashflow_history VALUES (?,?,?,?,?,?,?)",
+                (
+                    r["account"], r["event_date"], r["direction"], r["kind"],
+                    r.get("memo", ""), r["amount"], r.get("balance", 0.0),
+                ),
+            )
+    added = con.total_changes - before
+    con.close()
+    return added
+
+
+def load_cashflow_summary(as_of: str | None = None, path: Path = DB_PATH) -> dict[str, dict]:
+    """계좌별 현금 입금·출금 총합과 건수를 반환한다."""
+    if not path.exists():
+        return {}
+    con = connect(path)
+    sql = (
+        "SELECT account, direction, COUNT(*) cnt, COALESCE(SUM(amount), 0) total "
+        "FROM cashflow_history"
+    )
+    params: tuple = ()
+    if as_of:
+        sql += " WHERE event_date<=?"
+        params = (as_of,)
+    sql += " GROUP BY account, direction"
+    out: dict[str, dict] = {}
+    for r in con.execute(sql, params):
+        entry = out.setdefault(r["account"], {"in_sum": 0.0, "in_cnt": 0, "out_sum": 0.0, "out_cnt": 0})
+        if r["direction"] == "출금":
+            entry["out_sum"] = float(r["total"])
+            entry["out_cnt"] = int(r["cnt"])
+        else:
+            entry["in_sum"] = float(r["total"])
+            entry["in_cnt"] = int(r["cnt"])
     con.close()
     return out
 
@@ -233,3 +437,288 @@ def gold_position_history(start_date: str, end_date: str, path: Path = DB_PATH) 
     )]
     con.close()
     return rows
+
+
+# ── 영구 거래·배당 이력 (최초 1회 전체 적재 후 부족분만 증분 추가) ──
+
+
+def last_trade_dates(path: Path = DB_PATH) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    con = connect(path)
+    out = {r["account"]: r["d"] for r in con.execute(
+        "SELECT account, MAX(trade_date) d FROM trade_history GROUP BY account"
+    )}
+    con.close()
+    return out
+
+
+def last_cashflow_dates(path: Path = DB_PATH) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    con = connect(path)
+    out = {r["account"]: r["d"] for r in con.execute(
+        "SELECT account, MAX(event_date) d FROM cashflow_history GROUP BY account"
+    )}
+    con.close()
+    return out
+
+
+def upsert_cashflow_history(rows: list[dict], path: Path = DB_PATH) -> int:
+    if not rows:
+        return 0
+    con = connect(path)
+    before = con.total_changes
+    with con:
+        for r in rows:
+            con.execute(
+                "INSERT OR IGNORE INTO cashflow_history VALUES (?,?,?,?,?,?,?)",
+                (
+                    r["account"], r["event_date"], r["direction"], r["kind"],
+                    r.get("memo", ""), r["amount"], r.get("balance", 0.0),
+                ),
+            )
+    added = con.total_changes - before
+    con.close()
+    return added
+
+
+def load_cashflow_summary(as_of: str | None = None, path: Path = DB_PATH) -> dict[str, dict]:
+    """계좌별 현금 입금·출금 총합과 건수를 반환한다."""
+    if not path.exists():
+        return {}
+    con = connect(path)
+    sql = (
+        "SELECT account, direction, COUNT(*) cnt, COALESCE(SUM(amount), 0) total "
+        "FROM cashflow_history"
+    )
+    params: tuple = ()
+    if as_of:
+        sql += " WHERE event_date<=?"
+        params = (as_of,)
+    sql += " GROUP BY account, direction"
+    out: dict[str, dict] = {}
+    for r in con.execute(sql, params):
+        entry = out.setdefault(r["account"], {"in_sum": 0.0, "in_cnt": 0, "out_sum": 0.0, "out_cnt": 0})
+        if r["direction"] == "출금":
+            entry["out_sum"] = float(r["total"])
+            entry["out_cnt"] = int(r["cnt"])
+        else:
+            entry["in_sum"] = float(r["total"])
+            entry["in_cnt"] = int(r["cnt"])
+    con.close()
+    return out
+
+
+def last_dividend_dates(path: Path = DB_PATH) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    con = connect(path)
+    out = {r["account"]: r["d"] for r in con.execute(
+        "SELECT account, MAX(pay_date) d FROM dividend_history GROUP BY account"
+    )}
+    con.close()
+    return out
+
+
+def last_cashflow_dates(path: Path = DB_PATH) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    con = connect(path)
+    out = {r["account"]: r["d"] for r in con.execute(
+        "SELECT account, MAX(event_date) d FROM cashflow_history GROUP BY account"
+    )}
+    con.close()
+    return out
+
+
+def upsert_cashflow_history(rows: list[dict], path: Path = DB_PATH) -> int:
+    if not rows:
+        return 0
+    con = connect(path)
+    before = con.total_changes
+    with con:
+        for r in rows:
+            con.execute(
+                "INSERT OR IGNORE INTO cashflow_history VALUES (?,?,?,?,?,?,?)",
+                (
+                    r["account"], r["event_date"], r["direction"], r["kind"],
+                    r.get("memo", ""), r["amount"], r.get("balance", 0.0),
+                ),
+            )
+    added = con.total_changes - before
+    con.close()
+    return added
+
+
+def load_cashflow_summary(as_of: str | None = None, path: Path = DB_PATH) -> dict[str, dict]:
+    """계좌별 현금 입금·출금 총합과 건수를 반환한다."""
+    if not path.exists():
+        return {}
+    con = connect(path)
+    sql = (
+        "SELECT account, direction, COUNT(*) cnt, COALESCE(SUM(amount), 0) total "
+        "FROM cashflow_history"
+    )
+    params: tuple = ()
+    if as_of:
+        sql += " WHERE event_date<=?"
+        params = (as_of,)
+    sql += " GROUP BY account, direction"
+    out: dict[str, dict] = {}
+    for r in con.execute(sql, params):
+        entry = out.setdefault(r["account"], {"in_sum": 0.0, "in_cnt": 0, "out_sum": 0.0, "out_cnt": 0})
+        if r["direction"] == "출금":
+            entry["out_sum"] = float(r["total"])
+            entry["out_cnt"] = int(r["cnt"])
+        else:
+            entry["in_sum"] = float(r["total"])
+            entry["in_cnt"] = int(r["cnt"])
+    con.close()
+    return out
+
+
+def upsert_trade_history(rows: list[dict], path: Path = DB_PATH) -> int:
+    if not rows:
+        return 0
+    con = connect(path)
+    before = con.total_changes
+    with con:
+        for r in rows:
+            src = r.get("source", "")
+            # kt00015 정산 건이 들어오면 같은 체결의 kt00007 미정산 임시 행을 대체한다.
+            if src == "kt00015":
+                con.execute(
+                    "DELETE FROM trade_history WHERE account=? AND trade_date=? AND code=? AND quantity=? AND source='kt00007'",
+                    (r["account"], r["trade_date"], r.get("code", ""), r["quantity"]),
+                )
+            elif src == "kt00007":
+                exists = con.execute(
+                    "SELECT 1 FROM trade_history WHERE account=? AND trade_date=? AND code=? AND quantity=? AND source='kt00015' LIMIT 1",
+                    (r["account"], r["trade_date"], r.get("code", ""), r["quantity"]),
+                ).fetchone()
+                if exists:
+                    continue
+            con.execute(
+                "INSERT OR IGNORE INTO trade_history VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    r["account"], r["trade_date"], r.get("trade_time", ""), r["side"],
+                    r["name"], r.get("code", ""), r.get("currency", "KRW"),
+                    r["quantity"], r["price"], r["amount"], src,
+                ),
+            )
+    added = con.total_changes - before
+    con.close()
+    return added
+
+
+def upsert_dividend_history(rows: list[dict], path: Path = DB_PATH) -> int:
+    if not rows:
+        return 0
+    con = connect(path)
+    before = con.total_changes
+    with con:
+        for r in rows:
+            con.execute(
+                "INSERT OR IGNORE INTO dividend_history VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    r["account"], r["pay_date"], r["kind"], r["name"], r.get("code", ""),
+                    r.get("currency", "KRW"), r["amount"], r.get("settle_amount", r["amount"]),
+                    r.get("balance", 0.0),
+                ),
+            )
+    added = con.total_changes - before
+    con.close()
+    return added
+
+
+def load_recent_trades(as_of: str, days: int = 14, path: Path = DB_PATH) -> list[dict]:
+    """`trade_history`에서 `as_of` 기준 최근 `days`일 거래내역을 조회한다."""
+    if not path.exists():
+        return []
+    import datetime as _dt
+    cutoff = (_dt.date.fromisoformat(as_of) - _dt.timedelta(days=days)).isoformat()
+    con = connect(path)
+    rows = [dict(r) for r in con.execute(
+        "SELECT * FROM trade_history WHERE trade_date>=? AND trade_date<=? "
+        "ORDER BY trade_date DESC, trade_time DESC",
+        (cutoff, as_of),
+    )]
+    con.close()
+    return rows
+
+
+def load_dividends(as_of: str | None = None, path: Path = DB_PATH) -> dict[str, list[dict]]:
+    """`dividend_history`에서 계좌별 배당·분배금 입금 내역 전체를 최신순으로 반환한다."""
+    if not path.exists():
+        return {}
+    con = connect(path)
+    sql = "SELECT * FROM dividend_history"
+    params: tuple = ()
+    if as_of:
+        sql += " WHERE pay_date<=?"
+        params = (as_of,)
+    sql += " ORDER BY pay_date DESC"
+    out: dict[str, list[dict]] = {}
+    for r in con.execute(sql, params):
+        d = dict(r)
+        out.setdefault(d["account"], []).append(d)
+    con.close()
+    return out
+
+
+def last_cashflow_dates(path: Path = DB_PATH) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    con = connect(path)
+    out = {r["account"]: r["d"] for r in con.execute(
+        "SELECT account, MAX(event_date) d FROM cashflow_history GROUP BY account"
+    )}
+    con.close()
+    return out
+
+
+def upsert_cashflow_history(rows: list[dict], path: Path = DB_PATH) -> int:
+    if not rows:
+        return 0
+    con = connect(path)
+    before = con.total_changes
+    with con:
+        for r in rows:
+            con.execute(
+                "INSERT OR IGNORE INTO cashflow_history VALUES (?,?,?,?,?,?,?)",
+                (
+                    r["account"], r["event_date"], r["direction"], r["kind"],
+                    r.get("memo", ""), r["amount"], r.get("balance", 0.0),
+                ),
+            )
+    added = con.total_changes - before
+    con.close()
+    return added
+
+
+def load_cashflow_summary(as_of: str | None = None, path: Path = DB_PATH) -> dict[str, dict]:
+    """계좌별 현금 입금·출금 총합과 건수를 반환한다."""
+    if not path.exists():
+        return {}
+    con = connect(path)
+    sql = (
+        "SELECT account, direction, COUNT(*) cnt, COALESCE(SUM(amount), 0) total "
+        "FROM cashflow_history"
+    )
+    params: tuple = ()
+    if as_of:
+        sql += " WHERE event_date<=?"
+        params = (as_of,)
+    sql += " GROUP BY account, direction"
+    out: dict[str, dict] = {}
+    for r in con.execute(sql, params):
+        entry = out.setdefault(r["account"], {"in_sum": 0.0, "in_cnt": 0, "out_sum": 0.0, "out_cnt": 0})
+        if r["direction"] == "출금":
+            entry["out_sum"] = float(r["total"])
+            entry["out_cnt"] = int(r["cnt"])
+        else:
+            entry["in_sum"] = float(r["total"])
+            entry["in_cnt"] = int(r["cnt"])
+    con.close()
+    return out

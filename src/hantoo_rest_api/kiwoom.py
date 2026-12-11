@@ -134,7 +134,7 @@ def _post(token: str, api_id: str, body: dict, cont_key: str = "") -> tuple[dict
             timeout=15,
         )
         if resp.status_code == 429 and attempt < 3:
-            time.sleep(1.0 * (attempt + 1))
+            time.sleep(1.5 * (attempt + 1))
             continue
         resp.raise_for_status()
         data = resp.json()
@@ -268,7 +268,9 @@ def get_kiwoom_history(
     end = dt.date.today()
     records: list[KiwoomRecord] = []
     windows = 1 if days is not None else years
-    for _ in range(windows):
+    for w_idx in range(windows):
+        if w_idx > 0:
+            time.sleep(0.35)
         span = (days if days is not None else _WINDOW_DAYS - 1)
         start = end - dt.timedelta(days=span)
         body = {
